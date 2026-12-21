@@ -1,9 +1,12 @@
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { VoiceController } from "./src/controller.ts";
-import { DELEGATION_TYPE, type Runtime } from "./src/ports.ts";
+import { DELEGATION_TYPE, type Runtime, type LiveAdapter, type ProviderConfig } from "./src/ports.ts";
+import { resolveProvider } from "./src/providers.ts";
+export { registerLiveProvider } from "./src/providers.ts";
+export type { LiveAdapter, ProviderConfig, VoiceEvent, VoiceConnectOptions, LiveSession } from "./src/ports.ts";
 import { nativeRuntime } from "./src/runtime.ts";
 
-export function registerVoice(pi: ExtensionAPI, load: () => Promise<Runtime> = nativeRuntime, env: NodeJS.ProcessEnv = process.env): void {
+export function registerVoice(pi: ExtensionAPI, load: (adapter: LiveAdapter) => Promise<Runtime> = nativeRuntime, env: NodeJS.ProcessEnv = process.env): void {
   let voice: VoiceController | undefined;
   let starting = false;
   let generation = 0;
@@ -17,26 +20,29 @@ export function registerVoice(pi: ExtensionAPI, load: () => Promise<Runtime> = n
     voice = undefined;
     owner = undefined;
   };
-  pi.registerCommand("gemini-live", {
-    description: "Standalone Gemini voice: start, stop, status, mute, unmute, text <message>",
+  pi.registerCommand("voice", {
+    description: "OMP Live: start, stop, status, mute, unmute, text <message>, providers",
     handler: async (args, ctx) => {
       if (!eligible(ctx)) return;
       const match = /^(\S+)?(?:\s+([\s\S]*))?$/.exec(args.trim());
       const command = match?.[1] || "status";
+      if (command === "providers") { ctx.ui.notify("Providers: gemini (default), openai, azure, xai, custom compatible protocols, and registered adapters. Select with OMP_LIVE_PROVIDER; custom endpoints require an explicit protocol. Only adapters with resumption support can resume a dropped conversation.", "info"); return; }
       if (command === "stop") { stop(); return; }
-      if (command === "status") { ctx.ui.notify(voice?.status ?? (starting ? "Gemini voice: loading" : "Gemini voice: stopped"), "info"); return; }
+      if (command === "status") { ctx.ui.notify(voice?.status ?? (starting ? "OMP Live: loading" : "OMP Live: stopped"), "info"); return; }
       if (command === "mute" || command === "unmute") { voice?.mute(command === "mute"); return; }
-      if (command === "text") { if (voice) voice.text(match?.[2] ?? ""); else ctx.ui.notify("Start /gemini-live before sending voice text.", "warning"); return; }
-      if (command !== "start") { ctx.ui.notify("Use /gemini-live start|stop|status|mute|unmute|text <message>", "info"); return; }
+      if (command === "text") { if (voice) voice.text(match?.[2] ?? ""); else ctx.ui.notify("Start /voice before sending voice text.", "warning"); return; }
+      if (command !== "start") { ctx.ui.notify("Use /voice start|stop|status|mute|unmute|text <message>|providers", "info"); return; }
       if (starting || voice?.running) return;
       if (voice) stop();
-      if (!env.GEMINI_API_KEY?.trim()) { ctx.ui.notify("Set GEMINI_API_KEY before starting Gemini voice.", "error"); return; }
+      let selected: { config: ProviderConfig; adapter: LiveAdapter };
+      try { selected = resolveProvider(env); }
+      catch { ctx.ui.notify("OMP Live configuration is invalid. Check OMP_LIVE_PROVIDER, model, endpoint, protocol and the selected provider's API key.", "error"); return; }
       starting = true;
       owner = ctx.sessionManager.getSessionId();
       const token = ++generation;
-      ctx.ui.notify("Gemini Live sends microphone audio, the system prompt, recent conversation and coding results to Google. API billing applies. Use headphones. Model access is unverified.", "warning");
+      ctx.ui.notify(`OMP Live sends microphone audio, the system prompt, recent conversation and coding results to ${selected.config.provider}. API billing applies. Use headphones. Model access is unverified.`, "warning");
       try {
-        const runtime = await load();
+        const runtime = await load(selected.adapter);
         if (token !== generation) return;
         voice = new VoiceController(runtime, {
           systemPrompt: () => ctx.getSystemPrompt(),
@@ -45,14 +51,14 @@ export function registerVoice(pi: ExtensionAPI, load: () => Promise<Runtime> = n
           dispatch: (content, details) => pi.sendMessage({
             customType: DELEGATION_TYPE, content, details, display: true, attribution: "agent",
           }, { triggerTurn: true, deliverAs: "followUp" }),
-          widget: status => ctx.ui.setWidget("omp-gemini-voice", status ? [status, "/gemini-live stop | mute | unmute | text <message>"] : undefined),
+          widget: status => ctx.ui.setWidget("omp-live", status ? [status, "/voice stop | mute | unmute | text <message>"] : undefined),
           notify: message => ctx.ui.notify(message, "warning"),
           every: (callback, ms) => ctx.setInterval(callback, ms),
           clear: timer => ctx.clearTimer(timer as Timer),
         });
-        await voice.start(env.GEMINI_API_KEY, env.GEMINI_LIVE_MODEL || "gemini-4-live");
+        await voice.start(selected.config);
       } catch {
-        if (token === generation) { stop(); ctx.ui.notify("Gemini voice could not start. Check the native audio package and device permissions.", "error"); }
+        if (token === generation) { stop(); ctx.ui.notify("OMP Live could not start. Check the native audio package and device permissions.", "error"); }
       } finally { if (token === generation) starting = false; }
     },
   });

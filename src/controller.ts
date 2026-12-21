@@ -1,4 +1,4 @@
-import { Modality, Type, type FunctionCall, type LiveServerMessage } from "@google/genai";
+import type { ProviderConfig, VoiceEvent } from "./ports.ts";
 import { AudioPipe, decodePCM } from "./audio.ts";
 import { DELEGATION_TYPE, type Capture, type CaptureOpening, type Host, type LiveSession, type Playback, type Runtime } from "./ports.ts";
 
@@ -38,7 +38,7 @@ export function recentHistory(entries: readonly unknown[]): string {
 
 /** Classifies only locally; provider error text must never reach logs or the UI. */
 export function terminalFailure(code: number, reason: string): boolean {
-  if (/(?:401|403|404|429|quota|billing|resource.?exhausted|permission|unauthenticated|api.?key|not found|unsupported model)/i.test(reason)) return true;
+  if (/(?:401|403|404|429|quota|billing|resource.?exhausted|permission|unauthenticated|authentication|api.?key|not found|unsupported model|model unavailable|invalid server frame|unsupported server message)/i.test(reason)) return true;
   if (code === 1008 && /(?:client inactivity|goaway|drain deadline)/i.test(reason)) return false;
   return code === 1007 || code === 1008;
 }
@@ -48,7 +48,7 @@ export class VoiceController {
   private muted = false;
   private phase = "stopped";
   private key = "";
-  private model = "";
+  private config?: ProviderConfig;
   private timer: unknown;
   private serial = 0;
   private abort?: AbortController;
@@ -56,8 +56,13 @@ export class VoiceController {
   private opening?: CaptureOpening;
   private microphone?: Capture;
   private speaker?: Playback;
-  private pipe = new AudioPipe();
-  private audio: Float32Array[] = [];
+  private pipe: AudioPipe;
+  private audio: { samples: Float32Array; key?: string }[] = [];
+  private responseId?: string;
+  private generationId?: string;
+  private discarded = new Set<string>();
+  private played = new Map<string, { itemId: string; contentIndex: number; playedMs: number }>();
+  private writing?: { key: string; at: number; duration: number };
   private audioSize = 0;
   private outputAt = 0;
   private outputDone = false;
@@ -76,17 +81,17 @@ export class VoiceController {
 
   get running(): boolean { return this.active; }
 
-  constructor(private runtime: Runtime, private host: Host) {}
+  constructor(private runtime: Runtime, private host: Host) {
+    this.pipe = new AudioPipe(runtime.adapter.inputRate);
+  }
 
-  get status(): string { return `Gemini voice: ${this.phase}${this.muted ? " (muted)" : ""}${this.current ? ", coding request pending" : ""}`; }
+  get status(): string { return `OMP Live${this.config ? ` [${this.config.provider}/${this.config.model}]` : ""}: ${this.phase}${this.muted ? " (muted)" : ""}${this.current ? ", coding request pending" : ""}`; }
 
-  async start(key: string, model: string): Promise<void> {
+  async start(config: ProviderConfig): Promise<void> {
     if (this.active) return;
-    if (!key.trim()) { this.host.notify("Set GEMINI_API_KEY before starting Gemini voice."); return; }
-    if (!/^(?:models\/)?[A-Za-z0-9._-]+$/.test(model)) { this.host.notify("GEMINI_LIVE_MODEL is not a valid model ID."); return; }
     this.active = true;
-    this.key = key;
-    this.model = model;
+    this.key = config.apiKey;
+    this.config = config;
     this.muted = false;
     this.resume = undefined;
     this.connectedOnce = false;
@@ -94,6 +99,8 @@ export class VoiceController {
     this.fenced = false;
     this.droppingAudio = false;
     this.seen.clear();
+    this.discarded.clear();
+    this.responseId = this.generationId = undefined;
     this.phase = "connecting";
     this.host.widget(this.status);
     this.timer = this.host.every(() => this.tick(), 20);
@@ -102,10 +109,11 @@ export class VoiceController {
 
   stop(): void {
     this.active = false;
+    this.interruptPlayback();
     this.serial++;
     const session = this.session;
     this.session = undefined;
-    session?.close();
+    if (session) this.release(() => session.close());
     this.abort?.abort();
     this.abort = undefined;
     this.stopCapture();
@@ -130,15 +138,15 @@ export class VoiceController {
     this.pipe.clear();
     if (value) {
       this.stopCapture();
-      if (this.session) this.send(() => this.session!.sendRealtimeInput({ audioStreamEnd: true }));
+      if (this.session) this.send(() => this.session!.endAudio());
     } else if (this.session) void this.openCapture(this.serial);
     this.host.widget(this.status);
   }
 
   text(text: string): void {
-    if (!this.session) { this.host.notify("Gemini voice is not connected. Text was not sent."); return; }
+    if (!this.session) { this.host.notify("Provider voice is not connected. Text was not sent."); return; }
     if (!text.trim() || text.length > 16_000) { this.host.notify("Voice text must contain 1 to 16000 characters."); return; }
-    this.send(() => this.session!.sendClientContent({ turns: [{ role: "user", parts: [{ text: this.redact(text) }] }], turnComplete: true }));
+    this.send(() => this.session!.sendText(this.redact(text)));
   }
 
   private redact(text: string): string {
@@ -156,18 +164,10 @@ export class VoiceController {
       `Recent conversation:\n${recentHistory(this.host.history())}`,
     ].join("\n\n");
     try {
-      const session = await this.runtime.connect(this.key, {
-        model: this.model,
-        config: {
-          abortSignal: controller.signal,
-          responseModalities: [Modality.AUDIO],
-          systemInstruction: this.redact(instruction),
-          sessionResumption: this.resume ? { handle: this.resume } : {},
-          tools: [{ functionDeclarations: [{
-            name: "delegate", description: "Ask the omp coding agent to perform the user's coding or tool task and return its full final answer. Never repeat an uncertain action.",
-            parameters: { type: Type.OBJECT, properties: { task: { type: Type.STRING } }, required: ["task"] },
-          }] }],
-        },
+      const session = await this.runtime.adapter.connect(this.config!, {
+        signal: controller.signal,
+        instructions: this.redact(instruction),
+        resumeHandle: this.resume,
         callbacks: {
           onmessage: message => { if (this.active && serial === this.serial) this.receive(message); },
           onerror: event => { if (this.active && serial === this.serial) this.drop(1006, event.message || ""); },
@@ -189,7 +189,7 @@ export class VoiceController {
   private async openCapture(serial: number): Promise<void> {
     const captureSerial = ++this.captureSerial;
     try {
-      const opening = this.runtime.capture((error, samples) => {
+      const opening = this.runtime.capture(this.runtime.adapter.inputRate, (error, samples) => {
         if (!this.active || serial !== this.serial || captureSerial !== this.captureSerial || this.muted) return;
         if (error) { this.fail("Microphone capture failed. Check device permissions and restart voice."); return; }
         this.pipe.capture(samples, this.runtime.now());
@@ -206,21 +206,52 @@ export class VoiceController {
 
   private stopCapture(): void {
     this.captureSerial++;
-    this.opening?.cancel();
+    const opening = this.opening;
+    const microphone = this.microphone;
     this.opening = undefined;
-    this.microphone?.stop();
     this.microphone = undefined;
+    if (opening) this.release(() => opening.cancel());
+    if (microphone) this.release(() => microphone.stop());
+  }
+
+  private accountPlayback(): void {
+    const writing = this.writing;
+    if (!writing) return;
+    const part = this.played.get(writing.key);
+    if (part) part.playedMs += Math.max(0, Math.min(writing.duration, this.runtime.now() - writing.at));
+    this.writing = undefined;
+  }
+
+  private interruptPlayback(): void {
+    this.accountPlayback();
+    if (this.responseId) {
+      if (this.active && this.discarded.size >= 256 && !this.discarded.has(this.responseId)) { this.fail("Voice response limit reached. Restart voice."); return; }
+      this.discarded.add(this.responseId);
+    }
+    const value = { responseId: this.generationId, audio: [...this.played.values()] };
+    this.clearPlayback();
+    this.generationId = undefined;
+    if (this.session && (value.responseId || value.audio.length)) this.send(() => this.session!.interrupt(value));
   }
 
   private clearPlayback(): void {
-    this.speaker?.stop();
+    const current = this.speaker;
     this.speaker = undefined;
-    for (const speaker of this.draining) speaker.stop();
+    if (current) this.release(() => current.stop());
+    for (const speaker of this.draining) this.release(() => speaker.stop());
     this.draining.clear();
     this.audio = [];
+    this.played.clear();
+    this.writing = undefined;
     this.audioSize = 0;
     this.outputAt = 0;
     this.outputDone = false;
+  }
+
+  private release(action: () => void): void {
+    try { action(); } catch {
+      this.host.notify("OMP Live resource cleanup failed. Check audio devices before restarting.");
+    }
   }
 
   private fail(message: string): void {
@@ -231,18 +262,26 @@ export class VoiceController {
   private drop(code: number, reason: string): void {
     if (!this.active) return;
     if (terminalFailure(code, reason)) {
-      this.fail("Gemini rejected the session. Check API key, model access, billing, quota and setup. No automatic retry.");
+      const guidance: Record<string, string> = {
+        "Authentication failed": "Check the selected provider API key and permissions.",
+        "Model unavailable": "Check the configured model and account access.",
+        "Billing failed": "Check account billing status; no paid usage was enabled.",
+        "Quota exceeded": "Check provider quota and rate limits.",
+      };
+      this.fail(Object.hasOwn(guidance, reason)
+        ? `${this.config?.provider}: ${reason}. ${guidance[reason]} No automatic retry.`
+        : "Provider rejected the session. Check API key, model access, billing, quota and setup. No automatic retry.");
       return;
     }
-    if (this.connectedOnce && !this.resume) {
-      this.fail("Gemini disconnected without a usable resumption handle. Nothing was replayed; inspect any coding work before restarting.");
+    if (this.connectedOnce && (!this.runtime.adapter.supportsResumption || !this.resume)) {
+      this.fail("Provider disconnected without a usable resumption handle. Nothing was replayed; inspect any coding work before restarting.");
       return;
     }
-    if (this.retries >= 3) { this.fail("Gemini reconnect limit reached. Nothing was replayed; restart voice manually."); return; }
+    if (this.retries >= 3) { this.fail("Provider reconnect limit reached. Nothing was replayed; restart voice manually."); return; }
     this.serial++;
     const session = this.session;
     this.session = undefined;
-    session?.close();
+    if (session) this.release(() => session.close());
     this.abort?.abort();
     this.abort = undefined;
     this.stopCapture();
@@ -257,7 +296,7 @@ export class VoiceController {
 
   private send(action: () => void): void {
     try { action(); } catch {
-      this.host.notify("Gemini delivery is uncertain. The message will not be replayed.");
+      this.host.notify("Provider delivery is uncertain. The message will not be replayed.");
       this.drop(1006, "");
     }
   }
@@ -272,22 +311,25 @@ export class VoiceController {
         if (now - this.blockedAt > 3000) this.drop(1006, "");
       } else {
         this.blockedAt = undefined;
-        this.send(() => this.pipe.tick(now, value => this.session!.sendRealtimeInput(value)));
+        this.send(() => this.pipe.tick(now, this.session!));
         this.flushResult();
       }
       if (this.audio.length && now >= this.outputAt) {
         try {
-          this.speaker ??= this.runtime.playback();
+          this.speaker ??= this.runtime.playback(this.runtime.adapter.outputRate);
           const first = this.audio[0];
-          const frame = first.subarray(0, 480);
+          this.accountPlayback();
+          const frame = first.samples.subarray(0, Math.floor(this.runtime.adapter.outputRate / 50));
           this.speaker.write(frame);
+          if (first.key) this.writing = { key: first.key, at: now, duration: frame.length * 1000 / this.runtime.adapter.outputRate };
           this.audioSize -= frame.length;
-          if (first.length === frame.length) this.audio.shift();
-          else this.audio[0] = first.subarray(frame.length);
+          if (first.samples.length === frame.length) this.audio.shift();
+          else first.samples = first.samples.subarray(frame.length);
           // No catch-up burst: native queue stays at roughly one 20 ms frame.
-          this.outputAt = now + frame.length / 24;
+          this.outputAt = now + frame.length * 1000 / this.runtime.adapter.outputRate;
         } catch { this.fail("Speaker playback failed. Check the audio device and restart voice."); return; }
       } else if (this.outputDone && !this.audio.length && this.speaker && now >= this.outputAt) {
+        this.accountPlayback();
         const speaker = this.speaker;
         this.speaker = undefined;
         this.outputDone = false;
@@ -309,48 +351,73 @@ export class VoiceController {
     this.dispatchNext();
   }
 
-  private receive(message: LiveServerMessage): void {
-    const update = message.sessionResumptionUpdate;
-    if (update) this.resume = update.resumable && update.newHandle ? update.newHandle : undefined;
+  private receive(message: VoiceEvent): void {
+    const update = message.resume;
+    if (update && this.runtime.adapter.supportsResumption) this.resume = update.resumable ? (update.handle || this.resume) : undefined;
     if (message.goAway) { this.drop(1006, ""); return; }
-    for (const id of message.toolCallCancellation?.ids ?? []) {
+    for (const id of message.cancelledToolCalls ?? []) {
       if (typeof id !== "string" || id.length > 256 || this.seen.size >= 256) {
-        this.fail("Gemini tool cancellation limit reached."); return;
+        this.fail("Provider tool cancellation limit reached."); return;
       }
       this.seen.add(id);
       this.pending = this.pending.filter(call => call.id !== id);
       if (this.current?.id === id) {
         this.current.cancelled = true;
         if (!this.current.dispatched || this.current.result) this.current = undefined;
-        else this.host.notify("Gemini cancelled its request. Already admitted coding work is not aborted or undone.");
+        else this.host.notify("Provider cancelled its request. Already admitted coding work is not aborted or undone.");
       }
     }
-    for (const call of message.toolCall?.functionCalls ?? []) {
+    for (const call of message.toolCalls ?? []) {
       if (!this.active) return;
+      if (message.response && this.discarded.has(message.response.id)) continue;
       this.enqueue(call);
     }
-    const content = message.serverContent;
-    if (content?.interrupted) { this.clearPlayback(); this.droppingAudio = !content.turnComplete; return; }
-    if (content?.modelTurn) this.outputDone = false;
-    for (const part of content?.modelTurn?.parts ?? []) {
-      if (!part.inlineData?.data) continue;
-      if (part.inlineData.mimeType !== "audio/pcm;rate=24000") {
-        this.fail("Gemini returned unsupported audio. Expected mono PCM16 at 24000 Hz."); return;
-      }
-      if (this.droppingAudio) continue;
-      try {
-        const samples = decodePCM(part.inlineData.data);
-        if (this.audioSize + samples.length > 72_000) {
-          this.clearPlayback(); this.droppingAudio = true;
-          this.host.notify("Voice output exceeded the three-second playback buffer and was discarded.");
-        } else if (samples.length) { this.audio.push(samples); this.audioSize += samples.length; }
-      } catch { this.fail("Gemini returned an invalid audio frame."); return; }
+    if (message.response?.phase === "started") {
+      if (this.responseId !== message.response.id && (this.audio.length || this.writing || this.generationId)) this.interruptPlayback();
+      if (!this.active) return;
+      this.played.clear();
+      this.responseId = this.generationId = message.response.id;
+      this.droppingAudio = false;
     }
-    if (content?.turnComplete) { this.outputDone = true; this.droppingAudio = false; }
+    if (message.interrupted) {
+      const identified = this.responseId !== undefined;
+      this.interruptPlayback();
+      // Gemini has no response IDs and retains its interrupted-until-complete semantics.
+      this.droppingAudio = !identified && this.config?.protocol === "gemini" && !message.turnComplete;
+      return;
+    }
+    if (message.audio?.length) this.outputDone = false;
+    for (const part of message.audio ?? []) {
+      if (part.sampleRate !== this.runtime.adapter.outputRate) {
+        this.fail("Provider returned audio at an unsupported sample rate."); return;
+      }
+      if (this.droppingAudio || (part.responseId && (this.discarded.has(part.responseId) || part.responseId !== this.responseId))) continue;
+      try {
+        const samples = decodePCM(part.data);
+        if (part.itemId !== undefined && part.contentIndex !== undefined) {
+          const key = JSON.stringify([part.itemId, part.contentIndex]);
+          if (!this.played.has(key)) {
+            if (this.played.size >= 32) { this.fail("Voice audio item limit reached."); return; }
+            this.played.set(key, { itemId: part.itemId, contentIndex: part.contentIndex, playedMs: 0 });
+          }
+        }
+        if (this.audioSize + samples.length > this.runtime.adapter.outputRate * 3) {
+          this.interruptPlayback(); this.droppingAudio = !part.responseId;
+          this.host.notify("Voice output exceeded the three-second playback buffer and was discarded.");
+        } else if (samples.length) {
+          const key = part.itemId !== undefined && part.contentIndex !== undefined ? JSON.stringify([part.itemId, part.contentIndex]) : undefined;
+          this.audio.push({ samples, key }); this.audioSize += samples.length;
+        }
+      } catch { this.fail("Provider returned an invalid audio frame."); return; }
+    }
+    if (message.turnComplete && (!message.response || message.response.id === this.responseId)) {
+      this.outputDone = true; this.droppingAudio = false;
+      if (message.response) this.generationId = undefined;
+    }
   }
 
-  private enqueue(call: FunctionCall): void {
-    if (!call.id || call.id.length > 256) { this.fail("Gemini sent a tool call without a usable ID."); return; }
+  private enqueue(call: NonNullable<VoiceEvent["toolCalls"]>[number]): void {
+    if (!call.id || call.id.length > 256) { this.fail("Provider sent a tool call without a usable ID."); return; }
     if (this.seen.has(call.id)) return;
     if (this.seen.size >= 256 || this.pending.length >= 8) { this.fail("Voice coding request limit reached. Inspect coding work before restarting."); return; }
     this.seen.add(call.id);
@@ -451,10 +518,10 @@ export class VoiceController {
     call.sent = true; // At most one attempt, even if send throws after transport admission.
     this.current = undefined;
     try {
-      this.session.sendToolResponse({ functionResponses: [{ id: call.id, name: call.name, response: call.result }] });
+      this.session.sendToolResult(call.id, call.name, call.result);
     } catch {
       this.fenced = true;
-      this.host.notify("Gemini tool response delivery is uncertain. Neither the action nor the response will be replayed. Further coding delegation is disabled.");
+      this.host.notify("Provider tool response delivery is uncertain. Neither the action nor the response will be replayed. Further coding delegation is disabled.");
       this.drop(1006, "");
     }
     if (this.active) { this.host.widget(this.status); this.dispatchNext(); }

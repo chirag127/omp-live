@@ -1,7 +1,7 @@
 {
-  "name": "omp-gemini-voice",
+  "name": "omp-live",
   "version": "0.1.0",
-  "description": "Standalone Gemini Live voice and coding delegation for omp.",
+  "description": "Provider-neutral live voice and coding delegation for omp.",
   "type": "module",
   "license": "MIT",
   "author": "chirag127 <76880977+chirag127@users.noreply.github.com>",

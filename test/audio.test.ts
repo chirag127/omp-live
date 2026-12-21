@@ -10,8 +10,8 @@ describe("PCM and audio flow", () => {
   });
   test("gates silence after a tail, sends sparse silence keepalive, bounds input", () => {
     const sent: unknown[] = [];
-    const pipe = new AudioPipe();
-    const send = (value: unknown) => sent.push(value);
+    const pipe = new AudioPipe(16000);
+    const send = {sendAudio:(value:string)=>sent.push(value),endAudio:()=>sent.push({audioStreamEnd:true}),keepalive:()=>sent.push("keepalive")};
     pipe.capture(new Float32Array(320).fill(0.1), 0);
     pipe.tick(0, send);
     pipe.capture(new Float32Array(320), 500);
@@ -23,7 +23,7 @@ describe("PCM and audio flow", () => {
     pipe.tick(9000, send);
     expect(sent).toHaveLength(3);
     pipe.tick(10800, send);
-    expect(sent).toHaveLength(5);
+    expect(sent).toHaveLength(4);
     for (let i=0;i<100;i++) pipe.capture(new Float32Array(320).fill(.2), 11000);
     expect(pipe.queuedSamples).toBeLessThanOrEqual(4000);
     pipe.clear();

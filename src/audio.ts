@@ -1,4 +1,4 @@
-import type { LiveSendRealtimeInputParameters } from "@google/genai";
+import type { LiveSession } from "./ports.ts";
 
 export function encodePCM(samples: Float32Array): string {
   const bytes = Buffer.allocUnsafe(samples.length * 2);
@@ -20,9 +20,9 @@ export function decodePCM(data: string): Float32Array {
   return samples;
 }
 
-const SILENT_KEEPALIVE = encodePCM(new Float32Array(320));
 
 export class AudioPipe {
+  constructor(private rate: number) {}
   private queue: Float32Array[] = [];
   private count = 0;
   private voicedAt = -Infinity;
@@ -37,26 +37,26 @@ export class AudioPipe {
     if (samples.length && Math.sqrt(power / samples.length) >= 0.008) this.voicedAt = now;
     if (now - this.voicedAt > 600) return;
     // Keep at most 250 ms. Drop stale speech rather than accumulate latency.
-    const frame = samples.length > 4000 ? samples.slice(-4000) : samples.slice();
-    while (this.count + frame.length > 4000 && this.queue.length) this.count -= this.queue.shift()!.length;
+    const limit = Math.floor(this.rate / 4);
+    const frame = samples.length > limit ? samples.slice(-limit) : samples.slice();
+    while (this.count + frame.length > limit && this.queue.length) this.count -= this.queue.shift()!.length;
     this.queue.push(frame);
     this.count += frame.length;
   }
 
-  tick(now: number, send: (value: LiveSendRealtimeInputParameters) => void): void {
+  tick(now: number, session: Pick<LiveSession, "sendAudio" | "endAudio" | "keepalive">): void {
     if (this.queue.length) {
-      for (const samples of this.queue) send({ audio: { data: encodePCM(samples), mimeType: "audio/pcm;rate=16000" } });
+      for (const samples of this.queue) session.sendAudio(encodePCM(samples));
       this.queue = [];
       this.count = 0;
       this.sentAt = now;
       this.streaming = true;
     } else if (this.streaming && now - this.voicedAt > 600) {
-      send({ audioStreamEnd: true });
+      session.endAudio();
       this.streaming = false;
       this.sentAt = now;
     } else if (!this.streaming && now - this.sentAt >= 10_000) {
-      send({ audio: { data: SILENT_KEEPALIVE, mimeType: "audio/pcm;rate=16000" } });
-      send({ audioStreamEnd: true });
+      session.keepalive();
       this.sentAt = now;
     }
   }
